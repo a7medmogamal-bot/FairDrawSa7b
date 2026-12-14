@@ -1,0 +1,17 @@
+{
+  "version": 2,
+  "builds": [
+    {
+      "src": "index.py",
+      "use": "@vercel/python"
+    },
+    {
+      "src": "roulette.js",
+      "use": "@vercel/static"
+    }
+  ],
+  "routes": [
+    { "src": "/roulette.js", "dest": "/roulette.js" },
+    { "src": "/(.*)", "dest": "/index.py" }
+  ]
+}
