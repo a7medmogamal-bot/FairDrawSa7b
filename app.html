@@ -1,0 +1,387 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>FairDrawSa7b</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<style>
+  :root {
+    color-scheme: dark;
+    --bg: #0d1017;
+    --panel: #161b26;
+    --line: #232a3a;
+    --ink: #e9ecf3;
+    --muted: #9aa4b8;
+    --gold: #ffcc4d;
+    --good: #4ade80;
+    --bad: #f87171;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 18px 16px 28px;
+    font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    background: radial-gradient(1200px 600px at 50% -10%, #1b2233 0%, var(--bg) 60%);
+    color: var(--ink); min-height: 100vh;
+  }
+  main { max-width: 520px; margin: 0 auto; }
+  header { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 14px; }
+  .brand { font-weight: 800; letter-spacing: .5px; color: var(--gold); font-size: 1rem; }
+  button.lang {
+    background: var(--panel); color: var(--ink); border: 1px solid var(--line);
+    border-radius: 999px; padding: 6px 14px; font-size: .8rem; cursor: pointer;
+  }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 16px; padding: 16px; margin-bottom: 12px; }
+  h1 { font-size: 1.15rem; margin: 0 0 6px; }
+  .prize { color: var(--gold); font-weight: 700; margin: 0 0 12px; }
+  .meta { display: flex; flex-wrap: wrap; gap: 8px; font-size: .82rem; color: var(--muted); }
+  .pill { border: 1px solid var(--line); border-radius: 999px; padding: 4px 10px; }
+  .pill.live { color: var(--good); border-color: #1f4d34; }
+  .pill.ended { color: var(--gold); border-color: #4d3f1f; }
+  .wheel-wrap { position: relative; width: min(300px, 78vw); margin: 6px auto 0; aspect-ratio: 1/1; }
+  .pointer {
+    position: absolute; top: -8px; left: 50%; transform: translateX(-50%);
+    width: 0; height: 0; border-left: 13px solid transparent; border-right: 13px solid transparent;
+    border-top: 24px solid var(--gold); z-index: 2; filter: drop-shadow(0 2px 6px rgba(0,0,0,.5));
+  }
+  canvas { width: 100%; height: 100%; border-radius: 50%; box-shadow: 0 0 40px rgba(255,204,77,.16); }
+  .hub {
+    position: absolute; inset: 0; margin: auto; width: 58px; height: 58px; border-radius: 50%;
+    background: #0b0e15; border: 3px solid var(--gold); display: grid; place-items: center;
+    font-size: .62rem; letter-spacing: .5px; font-weight: 700; color: var(--gold); z-index: 1;
+  }
+  .result { text-align: center; font-size: 1.05rem; font-weight: 700; min-height: 1.4em; margin-top: 12px; }
+  .result.win { color: var(--good); }
+  .card-title { font-size: .85rem; color: var(--muted); margin: 0 0 4px; font-weight: 600; }
+  .winners { list-style: none; padding: 0; margin: 0; }
+  .winners li { display: flex; gap: 10px; align-items: center; padding: 7px 0; border-bottom: 1px dashed var(--line); }
+  .winners li:last-child { border-bottom: none; }
+  .winners .n { width: 22px; height: 22px; border-radius: 50%; background: #232a3a; display: grid; place-items: center; font-size: .72rem; color: var(--gold); }
+  .rows { margin: 0; }
+  .row { display: flex; justify-content: space-between; gap: 12px; padding: 7px 0; border-bottom: 1px dashed var(--line); font-size: .82rem; }
+  .row:last-child { border-bottom: none; }
+  .row .k { color: var(--muted); }
+  .row .v { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: .74rem; word-break: break-all; text-align: end; }
+  a { color: var(--gold); }
+  .cta { display: block; text-align: center; text-decoration: none; background: var(--gold); color: #171400; font-weight: 700; border-radius: 12px; padding: 12px; margin-top: 4px; }
+  .muted { color: var(--muted); font-size: .82rem; text-align: center; }
+  .hidden { display: none !important; }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <span class="brand">FairDrawSa7b</span>
+    <button class="lang" id="langBtn">EN</button>
+  </header>
+
+  <section class="card" id="head">
+    <h1 id="title">...</h1>
+    <p class="prize" id="prize"></p>
+    <div class="meta">
+      <span class="pill" id="statusPill"></span>
+      <span class="pill" id="countPill"></span>
+      <span class="pill" id="timePill"></span>
+    </div>
+  </section>
+
+  <section class="card">
+    <div class="wheel-wrap">
+      <div class="pointer"></div>
+      <canvas id="wheel" width="600" height="600"></canvas>
+      <div class="hub" id="hub">SA7B</div>
+    </div>
+    <div class="result" id="result"></div>
+  </section>
+
+  <section class="card hidden" id="winnersCard">
+    <h2 class="card-title" id="winnersTitle"></h2>
+    <h2 class="card-title" id="winnersTitle"></h2>
+    <ul class="winners" id="winnersList"></ul>
+  </section>
+
+  <section class="card">
+    <div class="rows">
+      <div class="row"><span class="k" id="kCommit"></span><span class="v" id="vCommit">-</span></div>
+      <div class="row"><span class="k" id="kSeed"></span><span class="v" id="vSeed">-</span></div>
+      <div class="row"><span class="k" id="kAlgo"></span><span class="v" id="vAlgo">-</span></div>
+    </div>
+    <a class="cta hidden" id="verifyLink" href="#" target="_blank" rel="noopener"></a>
+  </section>
+
+  <p class="muted" id="foot"></p>
+</main>
+
+<script>
+(function () {
+  'use strict';
+
+  var COPY = {
+    ar: {
+      dir: 'rtl',
+      active: 'شغال', ended: 'خلص', cancelled: 'اتلغى', drawing: 'جاري السحب', none: 'مفيش سحب',
+      entries: '{n} مشارك', entriesCap: '{n} / {cap} مشارك',
+      endsIn: 'باقي {t}', noTimer: 'بدون وقت', closed: 'قفل', d: 'ي', h: 'س', m: 'د', d: 'ي', h: 'س', m: 'د',
+      kCommit: 'الهاش قبل السحب', kSeed: 'البذرة بعد السحب', kAlgo: 'الخوارزمية',
+      verify: 'اتأكد من النتيجة بنفسك',
+      waiting: 'السحب لسه ما اتنفذش',
+      winner: 'الفائز: {name}',
+      winners: 'الفائزين',
+      empty: 'مفيش سحب هنا دلوقتي.',
+      loading: 'جاري التحميل...',
+      foot: 'الهاش منشور قبل السحب، والبذرة بعده. تقدر تتأكد من كل رقم بنفسك.',
+      lang: 'EN'
+    },
+    en: {
+      dir: 'ltr',
+      active: 'live', ended: 'finished', cancelled: 'cancelled', drawing: 'drawing', none: 'no giveaway',
+      entries: '{n} entries', entriesCap: '{n} / {cap} entries',
+      endsIn: 'ends in {t}', noTimer: 'no timer', closed: 'closed', d: 'd', h: 'h', m: 'm', d: 'd', h: 'h', m: 'm',
+      kCommit: 'Hash before the draw', kSeed: 'Seed after the draw', kAlgo: 'Algorithm',
+      verify: 'Check the result yourself',
+      waiting: 'The draw has not run yet',
+      winner: 'Winner: {name}',
+      winners: 'Winners',
+      empty: 'No giveaway here right now.',
+      loading: 'Loading...',
+      foot: 'The hash goes out before the draw, the seed after it. Every number is yours to check.',
+      lang: 'عربي'
+    }
+  };
+
+  var COLORS = ['#FF6B6B', '#4ECDC4', '#FFE66D', '#A78BFA', '#F472B6', '#34D399', '#FB923C', '#60A5FA'];
+  var params = new URLSearchParams(location.search);
+  var tg = window.Telegram && window.Telegram.WebApp ? window.Telegram.WebApp : null;
+  if (tg) { try { tg.ready(); tg.expand(); } catch (e) {} }
+
+  var gid = params.get('gid') || (tg && tg.initDataUnsafe && tg.initDataUnsafe.start_param) || '';
+  var chatId = params.get('chat_id') || (tg && tg.initDataUnsafe && tg.initDataUnsafe.chat && tg.initDataUnsafe.chat.id) || '';
+  var stored = null;
+  try { stored = localStorage.getItem('fds_lang'); } catch (e) {}
+  var lang = stored === 'en' || stored === 'ar' ? stored : 'ar';
+
+  var state = null;
+  var names = [];
+  var spunFor = null;
+  var clockSkew = 0;
+  var rotation = 0;
+  var spinning = false;
+
+  function t(key, vars) {
+    var text = COPY[lang][key] || key;
+    if (vars) {
+      Object.keys(vars).forEach(function (k) { text = text.replace('{' + k + '}', vars[k]); });
+    }
+    return text;
+  }
+
+  function el(id) { return document.getElementById(id); }
+
+  function applyLang(next) {
+    lang = next;
+    try { localStorage.setItem('fds_lang', lang); } catch (e) {}
+    document.documentElement.lang = lang;
+    document.documentElement.dir = COPY[lang].dir;
+    el('langBtn').textContent = COPY[lang].lang;
+    el('kCommit').textContent = t('kCommit');
+    el('kSeed').textContent = t('kSeed');
+    el('kAlgo').textContent = t('kAlgo');
+    el('verifyLink').textContent = t('verify');
+    el('winnersTitle').textContent = t('winners');
+    el('winnersTitle').textContent = t('winners');
+    el('foot').textContent = t('foot');
+    if (state) render();
+  }
+
+  function fmtLeft(ms) {
+    if (ms <= 0) return t('closed');
+    var total = Math.floor(ms / 1000);
+    var d = Math.floor(total / 86400);
+    var h = Math.floor((total % 86400) / 3600);
+    var m = Math.floor((total % 3600) / 60);
+    var s = total % 60;
+    if (d > 0) return d + t('d') + ' ' + h + t('h');
+    if (h > 0) return h + t('h') + ' ' + m + t('m');
+    return m + ':' + String(s).padStart(2, '0');
+  }
+
+  function drawWheel(list) {
+    var canvas = el('wheel');
+    var ctx = canvas.getContext('2d');
+    var size = canvas.width;
+    var cx = size / 2, cy = size / 2, r = size / 2 - 4;
+    var slots = Math.max(list.length, 6);
+    var arc = (Math.PI * 2) / slots;
+    ctx.clearRect(0, 0, size, size);
+    for (var i = 0; i < slots; i++) {
+      var start = i * arc - Math.PI / 2;
+      var end = start + arc;
+      ctx.beginPath();
+      ctx.moveTo(cx, cy);
+      ctx.arc(cx, cy, r, start, end);
+      ctx.closePath();
+      ctx.fillStyle = COLORS[i % COLORS.length];
+      ctx.globalAlpha = list[i] ? 1 : 0.35;
+      ctx.fill();
+      ctx.globalAlpha = 1;
+      ctx.strokeStyle = '#0d1017';
+      ctx.lineWidth = 3;
+      ctx.stroke();
+      if (list[i]) {
+        ctx.save();
+        ctx.translate(cx, cy);
+        ctx.rotate(start + arc / 2);
+        ctx.textAlign = 'right';
+        ctx.fillStyle = '#11151d';
+        ctx.font = 'bold 22px system-ui, sans-serif';
+        var label = String(list[i]).slice(0, 12);
+        ctx.fillText(label, r - 22, 8);
+        ctx.restore();
+      }
+    }
+    ctx.beginPath();
+    ctx.arc(cx, cy, 34, 0, Math.PI * 2);
+    ctx.fillStyle = '#0b0e15';
+    ctx.fill();
+  }
+
+  function spinTo(name) {
+    if (spinning) return;
+    var index = names.findIndex(function (n) { return n === name; });
+    if (index < 0) index = 0;
+    var slots = Math.max(names.length, 6);
+    var arcDeg = 360 / slots;
+    spinning = true;
+    var target = rotation + 360 * 6 + (360 - index * arcDeg - arcDeg / 2);
+    var from = rotation;
+    var started = performance.now();
+    var duration = 3600;
+    function frame(now) {
+      var p = Math.min((now - started) / duration, 1);
+      var eased = 1 - Math.pow(1 - p, 3);
+      rotation = from + (target - from) * eased;
+      el('wheel').style.transform = 'rotate(' + rotation + 'deg)';
+      if (p < 1) {
+        requestAnimationFrame(frame);
+      } else {
+        spinning = false;
+        if (tg && tg.HapticFeedback) { try { tg.HapticFeedback.notificationOccurred('success'); } catch (e) {} }
+      }
+    }
+    requestAnimationFrame(frame);
+  }
+
+  function render() {
+    var g = state;
+    if (!g) {
+      el('title').textContent = t('empty');
+      el('prize').textContent = '';
+      el('statusPill').textContent = '';
+      el('countPill').textContent = '';
+      el('timePill').textContent = '';
+      el('result').textContent = '';
+      return;
+    }
+    el('title').textContent = g.title || '';
+    el('prize').textContent = g.prize || '';
+    el('statusPill').textContent = t(g.status || 'none');
+    el('statusPill').className = 'pill ' + (g.status === 'ended' ? 'ended' : (g.status === 'active' ? 'live' : ''));
+    el('countPill').textContent = g.max_participants
+      ? t('entriesCap', { n: g.participant_count, cap: g.max_participants })
+      : t('entries', { n: g.participant_count });
+    el('timePill').style.display = '';
+    el('timePill').style.display = '';
+    if (g.end_time && g.status === 'active') {
+      var left = new Date(g.end_time).getTime() - (Date.now() + clockSkew);
+      el('timePill').textContent = t('endsIn', { t: fmtLeft(left) });
+    } else if (g.status === 'active') {
+      el('timePill').textContent = t('noTimer');
+    } else {
+      el('timePill').textContent = '';
+      el('timePill').style.display = 'none';
+    }
+    el('vCommit').textContent = g.commit || '-';
+    el('vSeed').textContent = g.seed || '-';
+    el('vAlgo').textContent = g.algorithm || '-';
+
+    var link = el('verifyLink');
+    link.href = '/verify/' + encodeURIComponent(g.id);
+    link.classList.toggle('hidden', !g.commit);
+
+    if (g.status === 'ended' && g.winners && g.winners.length) {
+      var list = el('winnersList');
+      list.innerHTML = '';
+      g.winners.forEach(function (w, i) {
+        var li = document.createElement('li');
+        var n = document.createElement('span');
+        n.className = 'n';
+        n.textContent = String(i + 1);
+        var name = document.createElement('span');
+        name.textContent = w.name || w.username || '';
+        li.appendChild(n);
+        li.appendChild(name);
+        list.appendChild(li);
+      });
+      el('winnersCard').classList.remove('hidden');
+      el('result').className = 'result win';
+      el('result').textContent = t('winner', { name: g.winners[0].name || '' });
+      if (spunFor !== g.id + ':' + (g.seed || '')) {
+        spunFor = g.id + ':' + (g.seed || '');
+        if (names.length) spinTo(g.winners[0].name || names[0]);
+      }
+    } else {
+      el('winnersCard').classList.add('hidden');
+      el('result').className = 'result';
+      el('result').textContent = g.status === 'active' ? t('waiting') : '';
+    }
+  }
+
+  function loadNames() {
+    if (!state || !state.id) return Promise.resolve();
+    if (state.status !== 'active' && state.status !== 'ended') return Promise.resolve();
+    return fetch('/api/public/entrants/' + encodeURIComponent(state.id), { cache: 'no-store' })
+      .then(function (r) { return r.json(); })
+      .then(function (data) {
+        if (data && data.ok && data.names) {
+          names = data.names;
+          drawWheel(names);
+        }
+      })
+      .catch(function () {});
+  }
+
+  var lastSignature = '';
+  function poll() {
+    var query = gid ? ('gid=' + encodeURIComponent(gid)) : (chatId ? ('chat_id=' + encodeURIComponent(chatId)) : '');
+    fetch('/api/public/state?' + query, { cache: 'no-store' })
+      .then(function (r) { return r.json(); })
+      .then(function (data) {
+        if (!data || !data.ok) return;
+        if (data.server_time) clockSkew = new Date(data.server_time).getTime() - Date.now();
+        var incoming = data.giveaway;
+        var signature = incoming ? [incoming.id, incoming.status, incoming.participant_count, incoming.seed].join('|') : 'none';
+        state = incoming;
+        if (!incoming) { render(); return; }
+        if (incoming.id !== gid) { gid = incoming.id; }
+        if (signature !== lastSignature) {
+          lastSignature = signature;
+          if (incoming.status === 'active' || incoming.status === 'ended') loadNames().then(render);
+          else render();
+        } else {
+          render();
+        }
+      })
+      .catch(function () {});
+  }
+
+  el('langBtn').addEventListener('click', function () { applyLang(lang === 'ar' ? 'en' : 'ar'); });
+
+  applyLang(lang);
+  el('title').textContent = t('loading');
+  poll();
+  setInterval(poll, 3000);
+  setInterval(function () { if (state) render(); }, 1000);
+})();
+</script>
+</body>
+</html>

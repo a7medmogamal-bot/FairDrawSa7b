@@ -1,0 +1,13 @@
+rules_version = '2';
+
+// FairDrawSa7b talks to Firestore through the Admin SDK only, from the
+// serverless function. The Admin SDK bypasses these rules, so every client
+// rule below can be a hard no. That is what makes the web key in the old
+// mini app harmless: it can no longer read or write anything.
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

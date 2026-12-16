@@ -1,288 +1,467 @@
-import os
+"""FairDrawSa7b: webhook, cron tick, public API and the pages.
+
+Vercel runs this as one Python function. Every route answers fast, and nothing
+slow happens inside the webhook: a draw that needs more time is resumed by the
+next tick.
+"""
+import hmac
 import json
-import asyncio
-import random
-import hashlib
-import requests
-from datetime import datetime, timedelta
-from flask import Flask, request, send_from_directory, Response
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, Bot
-from telegram.ext import Application, CommandHandler, CallbackQueryHandler, ContextTypes, MessageHandler, filters
+import os
+import sys
+import traceback
 
-# ==========================================
-# 1. الإعدادات
-# ==========================================
-BOT_TOKEN = os.getenv("BOT_TOKEN")
-CHANNEL_ID = os.getenv("CHANNEL_ID", "@FairDrawSa7b")
-CHANNEL_LINK = os.getenv("CHANNEL_LINK", "https://t.me/FairDrawSa7b")
-ADMIN_IDS = [int(x) for x in os.getenv("ADMIN_IDS", "").split(",") if x]
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-FIREBASE_PROJECT_ID = os.getenv("FIREBASE_PROJECT_ID", "fairdrawsa7b")
-FIREBASE_API_KEY = os.getenv("FIREBASE_API_KEY")
-FIRESTORE_URL = f"https://firestore.googleapis.com/v1/projects/{FIREBASE_PROJECT_ID}/databases/(default)/documents"
+from flask import Flask, Response, jsonify, request
 
+import config
+import fair
+import handlers
+import store
+import tg
+
+HERE = os.path.dirname(os.path.abspath(__file__))
 app = Flask(__name__)
-bot = Bot(token=BOT_TOKEN)
 
-# ==========================================
-# 2. دوال Firebase
-# ==========================================
-def firestore_create(collection, data):
-    url = f"{FIRESTORE_URL}/{collection}?key={FIREBASE_API_KEY}"
-    fields = {}
-    for k, v in data.items():
-        if v is None: continue
-        if isinstance(v, bool): fields[k] = {"booleanValue": v}
-        elif isinstance(v, int): fields[k] = {"integerValue": str(v)}
-        elif isinstance(v, str): fields[k] = {"stringValue": v}
-        elif isinstance(v, datetime): fields[k] = {"timestampValue": v.isoformat() + "Z"}
-    res = requests.post(url, json={"fields": fields})
-    return res.json().get('name', '').split('/')[-1]
 
-def firestore_get(collection, filters=None):
-    url = f"{FIRESTORE_URL}/{collection}?key={FIREBASE_API_KEY}"
-    res = requests.get(url)
-    docs = res.json().get('documents', [])
-    results = []
-    for doc in docs:
-        fields = doc.get('fields', {})
-        item = {}
-        for k, v in fields.items():
-            if 'stringValue' in v: item[k] = v['stringValue']
-            elif 'integerValue' in v: item[k] = int(v['integerValue'])
-            elif 'booleanValue' in v: item[k] = v['booleanValue']
-            elif 'timestampValue' in v: item[k] = v['timestampValue']
-        item['id'] = doc.get('name', '').split('/')[-1]
-        results.append(item)
-    if filters:
-        for key, val in filters.items():
-            results = [r for r in results if str(r.get(key)) == str(val)]
-    return results
-
-def firestore_update(collection, doc_id, data):
-    url = f"{FIRESTORE_URL}/{collection}/{doc_id}?key={FIREBASE_API_KEY}"
-    fields = {}
-    for k, v in data.items():
-        if isinstance(v, str): fields[k] = {"stringValue": v}
-        elif isinstance(v, int): fields[k] = {"integerValue": str(v)}
-        elif isinstance(v, bool): fields[k] = {"booleanValue": v}
-    requests.patch(url, json={"fields": fields})
-
-# ==========================================
-# 3. دوال مساعدة
-# ==========================================
-def is_admin(uid: int) -> bool: return uid in ADMIN_IDS
-
-async def is_subscribed(bot_instance, user_id: int) -> bool:
+def _log(message):
     try:
-        m = await bot_instance.get_chat_member(chat_id=CHANNEL_ID, user_id=user_id)
-        return m.status in ("member", "administrator", "creator")
-    except: return False
+        app.logger.warning(message)
+    except Exception:
+        pass
 
-def generate_seed(ids: list) -> str:
-    return hashlib.sha256(",".join(str(i) for i in sorted(ids)).encode()).hexdigest()
 
-# ==========================================
-# 4. لوحة التحكم (BotFather Style)
-# ==========================================
-async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user_id = update.effective_user.id
-    if not is_admin(user_id):
-        await update.message.reply_text(
-            "أهلاً بيك في **FairDrawSa7b**! 🎲\n\nأنا بوت سحوبات عادل وشفاف.\nللاستخدام، لازم تكون مشرف في جروب وتضيفني فيه.",
-            parse_mode="Markdown"
-        )
-        return
-    text = "🤖 **أهلاً بك في لوحة التحكم!**\n\nمن هنا تقدر تتحكم في كل حاجة تخص السحوبات."
-    keyboard = [
-        [InlineKeyboardButton("🚀 إنشاء سحب جديد", callback_data="panel_new")],
-        [InlineKeyboardButton("📊 الإحصائيات", callback_data="panel_stats"), InlineKeyboardButton("⚙️ الإعدادات", callback_data="panel_settings")]
-    ]
-    await update.message.reply_text(text, reply_markup=InlineKeyboardMarkup(keyboard), parse_mode="Markdown")
+def _bearer_ok():
+    expected = config.CRON_SECRET
+    if not expected:
+        return False
+    header = request.headers.get("Authorization", "")
+    token = header[7:] if header.lower().startswith("bearer ") else header
+    return hmac.compare_digest(token.strip(), expected)
 
-async def show_dashboard(update_or_query, context, is_edit=False):
-    ud = context.user_data
-    title, prize = ud.get('draft_title', 'غير محدد ❌'), ud.get('draft_prize', 'غير محدد ❌')
-    winners, max_p, duration = ud.get('draft_winners', 1), ud.get('draft_max_p', 0), ud.get('draft_duration', 0)
-    max_p_text = "مفتوح" if max_p == 0 else str(max_p)
-    duration_text = "بدون وقت" if duration == 0 else f"{duration} دقيقة [Beta]"
-    text = f"⚙️ **إعداد السحب**\n\n📝 الاسم: {title}\n🎁 الجايزة: {prize}\n🏆 الفائزين: {winners}\n👥 الحد الأقصى: {max_p_text}\n⏳ المدة: {duration_text}\n\nاضغط على أي زر للتعديل."
-    keyboard = [
-        [InlineKeyboardButton("✏️ الاسم", callback_data="dash_title"), InlineKeyboardButton("🎁 الجايزة", callback_data="dash_prize")],
-        [InlineKeyboardButton(f"🏆 الفائزين ({winners})", callback_data="dash_winners"), InlineKeyboardButton(f"👥 الحد الأقصى ({max_p_text})", callback_data="dash_maxp")],
-        [InlineKeyboardButton(f"⏳ المدة ({duration_text})", callback_data="dash_duration")],
-        [InlineKeyboardButton("🚀 إرسال السحب للجروب", callback_data="dash_send")]
-    ]
-    reply_markup = InlineKeyboardMarkup(keyboard)
-    if is_edit: await update_or_query.edit_message_text(text, reply_markup=reply_markup, parse_mode="Markdown")
-    else: await update_or_query.message.reply_text(text, reply_markup=reply_markup, parse_mode="Markdown")
 
-async def handle_text_input(update: Update, context):
-    waiting = context.user_data.get('waiting_for')
-    if not waiting: return
-    text, ud = update.message.text, context.user_data
-    if waiting == 'title': ud['draft_title'] = text
-    elif waiting == 'prize': ud['draft_prize'] = text
-    elif waiting in ('winners', 'maxp', 'duration'):
-        try:
-            val = int(text)
-            if waiting == 'winners': ud['draft_winners'] = max(1, val)
-            elif waiting == 'maxp': ud['draft_max_p'] = max(0, val)
-            elif waiting == 'duration': ud['draft_duration'] = max(0, val)
-        except: return await update.message.reply_text("❌ رقم غير صحيح.")
-    ud['waiting_for'] = None
-    await update.message.reply_text("✅ تم التحديث!")
-    await show_dashboard(update, context)
+def _webhook_ok():
+    if not config.WEBHOOK_SECRET:
+        return False
+    got = request.headers.get("X-Telegram-Bot-Api-Secret-Token", "")
+    return hmac.compare_digest(got.strip(), config.WEBHOOK_SECRET)
 
-async def on_dashboard_button(update: Update, context):
-    q = update.callback_query
-    if not is_admin(q.from_user.id): return await q.answer("❌ للمشرفين فقط.", show_alert=True)
-    data, ud = q.data, context.user_data
-    if data == "panel_new":
-        await q.answer()
-        ud.update({'draft_title': None, 'draft_prize': None, 'draft_winners': 1, 'draft_max_p': 0, 'draft_duration': 0, 'waiting_for': None, 'target_chat_id': q.message.chat_id})
-        await show_dashboard(q, context)
-    elif data == "panel_stats":
-        await q.answer()
-        await q.message.reply_text(f"📊 **الإحصائيات:**\n\nإجمالي السحوبات: {len(firestore_get('giveaways'))}")
-    elif data == "panel_settings":
-        await q.answer()
-        await q.message.reply_text("⚙️ **الإعدادات:**\n\nقريباً...")
-    elif data == "dash_title": ud['waiting_for'] = 'title'; await q.message.reply_text("✏️ اكتب الاسم:")
-    elif data == "dash_prize": ud['waiting_for'] = 'prize'; await q.message.reply_text("🎁 اكتب الجايزة:")
-    elif data == "dash_winners": ud['waiting_for'] = 'winners'; await q.message.reply_text("🏆 عدد الفائزين:")
-    elif data == "dash_maxp": ud['waiting_for'] = 'maxp'; await q.message.reply_text("👥 الحد الأقصى (0 للمفتوح):")
-    elif data == "dash_duration": ud['waiting_for'] = 'duration'; await q.message.reply_text("⏳ المدة بالدقايق (0 بدون) [Beta]:")
-    elif data == "dash_send":
-        if not ud.get('draft_title') or not ud.get('draft_prize'): return await q.answer("⚠️ حدد الاسم والجايزة!", show_alert=True)
-        chat_id, duration_mins = ud.get('target_chat_id'), ud.get('draft_duration', 0)
-        end_time = datetime.utcnow() + timedelta(minutes=duration_mins) if duration_mins > 0 else None
-        gid = firestore_create("giveaways", {
-            "chat_id": chat_id, "title": ud['draft_title'], "prize": ud['draft_prize'],
-            "max_participants": ud.get('draft_max_p', 0), "winners_count": ud.get('draft_winners', 1),
-            "status": "active", "end_time": end_time, "message_id": None, "created_at": datetime.utcnow()
-        })
-        g = {"id": gid, "title": ud['draft_title'], "prize": ud['draft_prize'], "max_participants": ud.get('draft_max_p', 0), "winners_count": ud.get('draft_winners', 1)}
-        text, kb = build_giveaway_message(g, 0, True, end_time)
-        msg = await context.bot.send_message(chat_id=chat_id, text=text, reply_markup=kb, parse_mode="Markdown")
-        firestore_update("giveaways", gid, {"message_id": msg.message_id})
-        await q.edit_message_text(f"✅ **تم إرسال السحب!**\n\n🎰 {g['title']}")
-        for key in list(ud.keys()): ud.pop(key, None)
 
-# ==========================================
-# 5. التفاعل والسحب
-# ==========================================
-def build_giveaway_message(g: dict, count: int, is_admin_user: bool, end_time=None):
-    max_p = g.get('max_participants', 0)
-    text = f"🎰 **{g['title']}**\n\n🎁 الجايزة: **{g['prize']}**\n🏆 الفائزين: **{g.get('winners_count', 1)}**\n👥 المشاركين: **{count}** / {max_p if max_p > 0 else 'مفتوح'}\n"
-    if end_time and (end_time - datetime.utcnow()).total_seconds() > 0:
-        mins, secs = divmod(int((end_time - datetime.utcnow()).total_seconds()), 60)
-        text += f"⏳ **متبقي:** `{mins:02d}:{secs:02d}` [Beta]\n"
-    text += f"\n🔗 القناة: {CHANNEL_LINK}\n\nاضغط انضمام للمشاركة!"
-    buttons = [[InlineKeyboardButton("🎉 انضمام", callback_data="join"), InlineKeyboardButton("⏰ فكرني", callback_data="remind")]]
-    if is_admin_user: buttons.append([InlineKeyboardButton("🎲 بدء السحب", callback_data="draw"), InlineKeyboardButton("🛑 إلغاء", callback_data="cancel")])
-    return text, InlineKeyboardMarkup(buttons)
+# --------------------------------------------------------------------------
+# Telegram webhook
+# --------------------------------------------------------------------------
+def _handle_webhook():
+    if not _webhook_ok():
+        return Response("forbidden", status=403)
+    update = request.get_json(silent=True) or {}
+    if not update:
+        return Response("ok", status=200)
+    if not store.claim_update(update.get("update_id")):
+        return Response("duplicate", status=200)
+    try:
+        handlers.handle_update(update)
+    except Exception:
+        # Answer Telegram anyway: a 5xx makes it redeliver the same update,
+        # which is how a half-finished draw used to run twice.
+        _log("handler failed: %s" % traceback.format_exc())
+    try:
+        handlers.tick()
+    except Exception:
+        _log("tick failed: %s" % traceback.format_exc())
+    return Response("ok", status=200)
 
-async def on_button(update: Update, context):
-    q = update.callback_query
-    user, chat_id, data = q.from_user, q.message.chat_id, q.data
-    if data == "join":
-        active = firestore_get("giveaways", {"chat_id": str(chat_id), "status": "active"})
-        if not active: return await q.answer("⚠️ السحب انتهى!", show_alert=True)
-        g = active[0]
-        if not await is_subscribed(context.bot, user.id): return await q.answer(f"❌ لازم تنضم للقناة:\n{CHANNEL_LINK}", show_alert=True)
-        if firestore_get(f"giveaways/{g['id']}/participants", {"user_id": str(user.id)}): return await q.answer("⚠️ مسجل بالفعل!", show_alert=True)
-        firestore_create(f"giveaways/{g['id']}/participants", {"user_id": user.id, "first_name": user.first_name or "", "username": user.username or ""})
-        await q.answer(f"✅ تم تسجيلك!")
-    elif data == "draw":
-        if not is_admin(user.id): return await q.answer("❌ للمشرفين فقط.", show_alert=True)
-        active = firestore_get("giveaways", {"chat_id": str(chat_id), "status": "active"})
-        if not active: return await q.answer("مفيش سحب.", show_alert=True)
-        await q.answer()
-        await do_draw(chat_id, context, reply_to=q.message, gid=active[0]['id'])
-    elif data == "cancel":
-        if not is_admin(user.id): return await q.answer("❌ للمشرفين فقط.", show_alert=True)
-        active = firestore_get("giveaways", {"chat_id": str(chat_id), "status": "active"})
-        if active: firestore_update("giveaways", active[0]['id'], {"status": "cancelled"}); await q.answer("🛑 اتلغى"); await q.edit_message_text("🛑 تم إلغاء السحب.")
 
-async def do_draw(chat_id, context, reply_to, gid):
-    g_docs = firestore_get("giveaways", {"id": gid})
-    if not g_docs: return
-    g = g_docs[0]
-    ps = firestore_get(f"giveaways/{gid}/participants")
-    if not ps: return await reply_to.send_message(chat_id=chat_id, text="😅 مفيش مشاركين.")
-    valid = [p for p in ps if await is_subscribed(context.bot, p["user_id"])]
-    if not valid:
-        firestore_update("giveaways", gid, {"status": "ended"})
-        return await reply_to.send_message(chat_id=chat_id, text="❌ كل المشاركين خرجوا.")
-    seed = generate_seed([p["user_id"] for p in valid])
-    random.seed(seed)
-    shuffled = random.sample(valid, len(valid))
-    selected = shuffled[:g.get('winners_count', 1)]
-    txt = f"🏆 **نتيجة {g['title']}!**\n\n"
-    for idx, w in enumerate(selected, start=1): txt += f"{idx}. **{w['first_name']}**\n"
-    txt += f"\n🎁 الجايزة: **{g['prize']}**\n🔐 `Seed: {seed[:16]}...`"
-    firestore_update("giveaways", gid, {"status": "ended", "seed": seed})
-    await reply_to.send_message(chat_id=chat_id, text=txt, parse_mode="Markdown")
+@app.route("/webhook", methods=["POST"])
+def webhook_legacy():
+    return _handle_webhook()
 
-# ==========================================
-# 6. Vercel Routes (Webhook & Cron & Web Page)
-# ==========================================
-@app.route('/webhook', methods=['POST'])
+
+@app.route("/api/telegram/webhook", methods=["POST"])
 def webhook():
+    return _handle_webhook()
+
+
+# --------------------------------------------------------------------------
+# Cron / tick
+# --------------------------------------------------------------------------
+@app.route("/api/cron/tick", methods=["GET", "POST"])
+def cron_tick():
+    if not _bearer_ok():
+        return Response("forbidden", status=403)
     try:
-        update_data = request.get_json(force=True)
-        application = Application.builder().token(BOT_TOKEN).build()
-        application.add_handler(CommandHandler("start", cmd_start))
-        application.add_handler(CommandHandler("new", cmd_start))
-        application.add_handler(CallbackQueryHandler(on_dashboard_button, pattern="^(dash_|panel_)"))
-        application.add_handler(CallbackQueryHandler(on_button, pattern="^(join|remind|draw|cancel)$"))
-        application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text_input))
-        update = Update.de_json(update_data, application.bot)
-        asyncio.run(application.process_update(update))
-        return "OK", 200
-    except Exception as e: return str(e), 500
+        result = handlers.tick(force=True)
+        return jsonify({"ok": True, "result": result})
+    except Exception:
+        _log("cron failed: %s" % traceback.format_exc())
+        return jsonify({"ok": False}), 500
 
-@app.route('/cron', methods=['GET'])
-def cron_job():
-    try: asyncio.run(check_and_draw_cron()); return "Cron Done", 200
-    except Exception as e: return str(e), 500
 
-async def check_and_draw_cron():
-    now = datetime.utcnow()
-    for g in firestore_get("giveaways", {"status": "active"}):
-        end_time_str = g.get('end_time')
-        if not end_time_str: continue
-        try: end_time = datetime.fromisoformat(end_time_str.replace('Z', '+00:00'))
-        except: continue
-        if end_time.replace(tzinfo=None) <= now:
-            chat_id, gid = g['chat_id'], g['id']
-            await bot.send_message(chat_id=chat_id, text="⏰ **انتهى الوقت! جاري السحب...**")
-            class FakeMessage:
-                async def send_message(self, chat_id, text, **kwargs): await bot.send_message(chat_id=chat_id, text=text, **kwargs)
-            class FakeContext:
-                def __init__(self, bot_instance): self.bot = bot_instance
-            await do_draw(chat_id, FakeContext(bot), reply_to=FakeMessage(), gid=gid)
+@app.route("/setup", methods=["POST", "GET"])
+def setup():
+    if not _bearer_ok():
+        return Response("forbidden", status=403)
+    url = config.PUBLIC_BASE_URL + "/webhook"
+    try:
+        result = tg.set_webhook(url, config.WEBHOOK_SECRET)
+    except tg.TelegramError as exc:
+        return jsonify({"ok": False, "error": exc.description}), 400
+    return jsonify({"ok": True, "webhook": url, "telegram": result})
 
-@app.route('/roulette.js')
-def serve_roulette(): return send_from_directory('.', 'roulette.js')
 
-@app.route('/')
-def home():
-    # هنا السر: بنقدم صفحة HTML صغيرة بتستدعي الجافاسكريبت
-    html_content = """
-    <!DOCTYPE html>
-    <html lang="ar" dir="rtl">
-    <head>
-        <meta charset="UTF-8">
-        <meta name="viewport" content="width=device-width, initial-scale=1.0">
-        <title>FairDrawSa7b - الروليت</title>
-        <script src="https://telegram.org/js/telegram-web-app.js"></script>
-    </head>
-    <body>
-        <!-- الجافاسكريبت هو اللي هيبني كل حاجة جوه الـ body -->
-        <script src="/roulette.js"></script>
-    </body>
-    </html>
-    """
-    return Response(html_content, mimetype='text/html')
+@app.route("/health", methods=["GET"])
+def health():
+    return jsonify({
+        "ok": True,
+        "bot_token": bool(config.BOT_TOKEN),
+        "webhook_secret": bool(config.WEBHOOK_SECRET),
+        "cron_secret": bool(config.CRON_SECRET),
+        "service_account": config.service_account_info() is not None,
+        "project": config.FIREBASE_PROJECT_ID,
+        "algorithm": fair.ALGORITHM,
+    })
+
+
+# --------------------------------------------------------------------------
+# Public read-only API for the mini app and the verifier
+# --------------------------------------------------------------------------
+def _public(giveaway):
+    if not giveaway:
+        return None
+    revealed = bool(giveaway.get("seed_revealed"))
+    cap = int(giveaway.get("max_participants") or 0)
+    return {
+        "id": giveaway.get("id"),
+        "title": giveaway.get("title") or "",
+        "prize": giveaway.get("prize") or "",
+        "status": giveaway.get("status") or "unknown",
+        "lang": giveaway.get("lang") or config.DEFAULT_LANG,
+        "participant_count": int(giveaway.get("participant_count") or 0),
+        "max_participants": cap,
+        "winners_count": int(giveaway.get("winners_count") or 1),
+        "created_at": store.as_dt(giveaway.get("created_at")).isoformat() if store.as_dt(giveaway.get("created_at")) else None,
+        "end_time": store.as_dt(giveaway.get("end_time")).isoformat() if store.as_dt(giveaway.get("end_time")) else None,
+        "algorithm": giveaway.get("algorithm") or fair.ALGORITHM,
+        "commit": giveaway.get("commit") or "",
+        "seed": (giveaway.get("seed") or "") if revealed else None,
+        "participants_hash": (giveaway.get("participants_hash") or "") if revealed else None,
+        "participant_ids": list(giveaway.get("participant_ids") or []) if revealed else None,
+        "winners": [{"name": w.get("name") or "", "username": w.get("username") or ""}
+                    for w in (giveaway.get("winners") or [])] if revealed else None,
+        "excluded_count": len(giveaway.get("excluded_ids") or []) if revealed else None,
+        "drawn_at": store.as_dt(giveaway.get("drawn_at")).isoformat() if store.as_dt(giveaway.get("drawn_at")) else None,
+    }
+
+
+def _lookup():
+    gid = (request.args.get("gid") or "").strip()
+    if gid:
+        return store.get_giveaway(gid)
+    chat_id = (request.args.get("chat_id") or "").strip()
+    if chat_id.lstrip("-").isdigit():
+        found = store.active_giveaway(int(chat_id))
+        if found:
+            return found
+        return store.newest_giveaway_for_chat(int(chat_id))
+    return store.newest_giveaway()
+
+
+@app.route("/api/public/state", methods=["GET"])
+def public_state():
+    try:
+        giveaway = _lookup()
+        body = {"ok": True, "giveaway": _public(giveaway), "server_time": store.now().isoformat()}
+        response = jsonify(body)
+        response.headers["Cache-Control"] = "public, max-age=2"
+        return response
+    except Exception:
+        _log("public state failed: %s" % traceback.format_exc())
+        return jsonify({"ok": False, "giveaway": None}), 200
+
+
+@app.route("/api/public/giveaway/<gid>", methods=["GET"])
+def public_giveaway(gid):
+    try:
+        giveaway = store.get_giveaway(gid)
+        response = jsonify({"ok": True, "giveaway": _public(giveaway)})
+        response.headers["Cache-Control"] = "public, max-age=5"
+        return response
+    except Exception:
+        _log("public giveaway failed: %s" % traceback.format_exc())
+        return jsonify({"ok": False, "giveaway": None}), 200
+
+
+@app.route("/api/public/entrants/<gid>", methods=["GET"])
+def public_entrants(gid):
+    """First names only, for the wheel. Read once when the list changes."""
+    try:
+        giveaway = store.get_giveaway(gid)
+        if not giveaway:
+            return jsonify({"ok": False, "names": []})
+        people = store.participants(gid, limit=120)
+        names = [((p["name"] or p["username"] or str(p["user_id"]))[:20]) for p in people]
+        response = jsonify({"ok": True, "names": names,
+                            "total": int(giveaway.get("participant_count") or len(names))})
+        response.headers["Cache-Control"] = "public, max-age=5"
+        return response
+    except Exception:
+        _log("public entrants failed: %s" % traceback.format_exc())
+        return jsonify({"ok": False, "names": []}), 200
+
+
+
+
+
+
+# --------------------------------------------------------------------------
+# Pages
+# --------------------------------------------------------------------------
+def _read(name):
+    path = os.path.join(HERE, name)
+    with open(path, "r", encoding="utf-8") as fh:
+        return fh.read()
+
+
+@app.route("/", methods=["GET"])
+def mini_app():
+    try:
+        return Response(_read("app.html"), mimetype="text/html")
+    except OSError:
+        return Response("mini app is missing", status=500)
+
+
+VERIFY_PAGE = """<!DOCTYPE html>
+<html lang="{lang}" dir="{dir}">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>FairDrawSa7b - {title}</title>
+<style>
+  :root {{ color-scheme: dark; }}
+  body {{ margin:0; padding:24px; font-family:system-ui,-apple-system,"Segoe UI",sans-serif;
+         background:#0f1117; color:#e8eaf0; line-height:1.6; }}
+  main {{ max-width:760px; margin:0 auto; }}
+  h1 {{ font-size:1.35rem; color:#ffcc4d; margin:0 0 4px; }}
+  p.sub {{ color:#9aa3b2; margin:0 0 20px; }}
+  .card {{ background:#171a23; border:1px solid #232838; border-radius:14px; padding:16px 18px; margin-bottom:14px; }}
+  .row {{ display:flex; gap:10px; justify-content:space-between; align-items:flex-start; padding:6px 0; border-bottom:1px dashed #232838; }}
+  .row:last-child {{ border-bottom:none; }}
+  .k {{ color:#9aa3b2; font-size:.85rem; }}
+  .v {{ font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:.82rem; word-break:break-all;
+        direction:ltr; text-align:left; unicode-bidi:embed; }}
+  .ok {{ color:#4ade80; font-weight:700; }}
+  .bad {{ color:#f87171; font-weight:700; }}
+  #verdict {{ font-family:system-ui,sans-serif; font-size:.95rem; text-align:start;
+             padding:0 0 12px; }}
+  #verdict {{ font-family:system-ui,sans-serif; font-size:.95rem; direction:inherit; text-align:start;
+             padding:0 0 12px; }}
+  h2 {{ font-size:1rem; margin:0 0 10px; color:#cfd5e2; }}
+  ol {{ margin:0; padding-inline-start:20px; }}
+  li {{ margin-bottom:8px; }}
+  code {{ background:#0b0d13; padding:2px 5px; border-radius:5px; font-size:.85em; }}
+  .pill {{ display:inline-block; padding:3px 10px; border-radius:999px; font-size:.78rem; background:#232838; }}
+  .big {{ font-size:1.05rem; }}
+</style>
+</head>
+<body>
+<main>
+  <h1>🔍 {heading}</h1>
+  <p class="sub">{subtitle}</p>
+
+  <div class="card">
+    <div class="row"><span class="k">{k_title}</span><span class="v">{title}</span></div>
+    <div class="row"><span class="k">{k_prize}</span><span class="v">{prize}</span></div>
+    <div class="row"><span class="k">{k_status}</span><span class="v">{status}</span></div>
+    <div class="row"><span class="k">{k_count}</span><span class="v">{count}</span></div>
+    <div class="row"><span class="k">{k_winners}</span><span class="v big">{winners}</span></div>
+  </div>
+
+  <div class="card">
+    <h2>{h_verify}</h2>
+    <div id="verdict">{checking}</div>
+    <div class="row"><span class="k">{k_commit}</span><span class="v">{commit}</span></div>
+    <div class="row"><span class="k">{k_seed}</span><span class="v">{seed}</span></div>
+    <div class="row"><span class="k">{k_phash}</span><span class="v">{phash}</span></div>
+    <div class="row"><span class="k">{k_algorithm}</span><span class="v">{algorithm}</span></div>
+    <div class="row"><span class="k">{k_excluded}</span><span class="v">{excluded}</span></div>
+  </div>
+
+  <div class="card">
+    <h2>{h_how}</h2>
+    <ol>{steps}</ol>
+  </div>
+</main>
+<script>
+const data = {payload};
+async function sha256(text) {{
+  const bytes = new TextEncoder().encode(text);
+  const digest = await crypto.subtle.digest('SHA-256', bytes);
+  return Array.from(new Uint8Array(digest)).map(b => b.toString(16).padStart(2, '0')).join('');
+}}
+async function verify() {{
+  const box = document.getElementById('verdict');
+  if (!data.seed || !data.participant_ids) {{
+    box.textContent = data.pending_text;
+    return;
+  }}
+  const commit = await sha256(data.seed + ':' + data.id);
+  const ids = data.participant_ids.slice().sort((a, b) => a - b);
+  const phash = await sha256(ids.join(','));
+  const pool = ids.slice();
+  const picked = [];
+  for (let i = 0; i < data.winners.length; i++) {{
+    const h = await sha256(data.seed + ':' + phash + ':' + i);
+    let index = 0n;
+    for (const ch of h) index = (index * 16n + BigInt(parseInt(ch, 16))) % BigInt(pool.length);
+    picked.push(pool.splice(Number(index), 1)[0]);
+  }}
+  const expected = data.winner_ids.join(',');
+  const got = picked.join(',');
+  const allGood = commit === data.commit && phash === data.participants_hash && expected === got;
+  box.innerHTML = allGood
+    ? '<span class="ok">' + data.text_ok + '</span>'
+    : '<span class="bad">' + data.text_bad + '</span>';
+}}
+verify();
+</script>
+</body>
+</html>
+"""
+
+VERIFY_COPY = {
+    "ar": {
+        "heading": "إثبات العدالة",
+        "subtitle": "كل الأرقام اللي محتاجها عشان تتأكد من نتيجة السحب بنفسك.",
+        "k_title": "السحب",
+        "k_prize": "الجايزة",
+        "k_status": "الحالة",
+        "k_count": "المشاركين",
+        "k_winners": "الفائزين",
+        "h_verify": "التحقق",
+        "checking": "جاري التحقق...",
+        "k_commit": "الهاش المنشور قبل السحب",
+        "k_seed": "البذرة بعد السحب",
+        "k_phash": "هاش قائمة المشاركين",
+        "k_algorithm": "الخوارزمية",
+        "k_excluded": "اتشالوا لخروجهم من القناة",
+        "h_how": "خطوات التحقق",
+        "steps": [
+            "خد البذرة والـ id، واعمل sha256 للاتنين بالشكل ده: <code>seed:id</code>. الناتج لازم يساوي الهاش المنشور قبل السحب.",
+            "رتب أرقام المشاركين تصاعدي، ووصلهم بفاصلة، واعملهم sha256. الناتج لازم يساوي هاش القائمة.",
+            "لكل فائز رقم i: اعمل sha256 للنص <code>seed:phash:i</code>، حوّله لرقم، خد الباقي على عدد المتبقي في القائمة، وده اختياره. شيله من القائمة وكرر.",
+            "النتيجة لازم تطلع نفس الفائزين اللي فوق. الصفحة دي بتعمل الحساب ده بنفسها فوق.",
+        ],
+        "pending_text": "السحب لسه ما اتنفذش، البذرة تتنشر بعد السحب.",
+        "text_ok": "✅ كل حاجة مطابقة: الهاش، قائمة المشاركين، والفائزين.",
+        "text_bad": "❌ في حاجة مش مطابقة. البيانات اللي فوق مش بتتطابق مع الخوارزمية.",
+        "status": {"active": "شغال", "drawing": "جاري السحب", "ended": "خلص", "cancelled": "اتلغى"},
+    },
+    "en": {
+        "heading": "Fairness proof",
+        "subtitle": "Everything you need to check this draw yourself.",
+        "k_title": "Giveaway",
+        "k_prize": "Prize",
+        "k_status": "Status",
+        "k_count": "Entries",
+        "k_winners": "Winners",
+        "h_verify": "Verification",
+        "checking": "Checking...",
+        "k_commit": "Hash published before the draw",
+        "k_seed": "Seed revealed after the draw",
+        "k_phash": "Participants hash",
+        "k_algorithm": "Algorithm",
+        "k_excluded": "Removed for leaving the channel",
+        "h_how": "How to check it",
+        "steps": [
+            "Take the seed and the giveaway id and hash <code>seed:id</code> with sha256. It must equal the hash published before the draw.",
+            "Sort the participant ids ascending, join them with commas, hash that with sha256. It must equal the participants hash.",
+            "For each winner i: hash <code>seed:phash:i</code> with sha256, turn it into a number, take it modulo the number of people left in the pool, and that is the pick. Remove the pick and repeat.",
+            "You must end up with the winners shown above. This page does the same arithmetic below and tells you if it agrees.",
+        ],
+        "pending_text": "This draw has not run yet. The seed is published when it does.",
+        "text_ok": "✅ Everything matches: the commitment, the participant list and the winners.",
+        "text_bad": "❌ Something does not match. The data above does not agree with the algorithm.",
+        "status": {"active": "live", "drawing": "drawing", "ended": "finished", "cancelled": "cancelled"},
+    },
+}
+
+
+def render_verify_page(giveaway):
+    """The verifier page, built from a giveaway document. Pure, so it is testable."""
+    lang = (giveaway.get("lang") or config.DEFAULT_LANG).lower()[:2]
+    if lang not in ("ar", "en"):
+        lang = config.DEFAULT_LANG
+    copy = VERIFY_COPY.get(lang) or VERIFY_COPY["ar"]
+    revealed = bool(giveaway.get("seed_revealed"))
+    winners = giveaway.get("winners") or []
+    winner_names = " \u00b7 ".join(
+        '<span dir="auto">%s</span>' % tg.esc(w.get("name") or w.get("user_id")) for w in winners
+    )
+    payload = {
+        "id": giveaway.get("id"),
+        "seed": giveaway.get("seed") if revealed else None,
+        "commit": giveaway.get("commit") or "",
+        "participants_hash": giveaway.get("participants_hash") if revealed else "",
+        "participant_ids": list(giveaway.get("participant_ids") or []) if revealed else None,
+        "winner_ids": [int(w.get("user_id")) for w in winners] if revealed else [],
+        "winners": [{"name": w.get("name") or "", "user_id": w.get("user_id")} for w in winners],
+        "pending_text": copy["pending_text"],
+        "text_ok": copy["text_ok"],
+        "text_bad": copy["text_bad"],
+    }
+    status = giveaway.get("status") or "unknown"
+    return VERIFY_PAGE.format(
+        lang=lang,
+        dir=("rtl" if lang == "ar" else "ltr"),
+        title=tg.esc(giveaway.get("title") or "FairDrawSa7b"),
+        heading=copy["heading"],
+        subtitle=copy["subtitle"],
+        k_title=copy["k_title"],
+        k_prize=copy["k_prize"],
+        k_status=copy["k_status"],
+        k_count=copy["k_count"],
+        k_winners=copy["k_winners"],
+        h_verify=copy["h_verify"],
+        checking=copy["checking"],
+        k_commit=copy["k_commit"],
+        k_seed=copy["k_seed"],
+        k_phash=copy["k_phash"],
+        k_algorithm=copy["k_algorithm"],
+        k_excluded=copy["k_excluded"],
+        h_how=copy["h_how"],
+        steps="".join("<li>%s</li>" % step for step in copy["steps"]),
+        prize=tg.esc(giveaway.get("prize") or ""),
+        status=copy["status"].get(status, status),
+        count=int(giveaway.get("participant_count") or 0),
+        winners=winner_names or "-",
+        commit=giveaway.get("commit") or "",
+        seed=(giveaway.get("seed") or "") if revealed else "-",
+        phash=(giveaway.get("participants_hash") or "") if revealed else "-",
+        algorithm=giveaway.get("algorithm") or fair.ALGORITHM,
+        excluded=len(giveaway.get("excluded_ids") or []),
+        payload=json.dumps(payload, ensure_ascii=False).replace("</", "<\\/"),
+    )
+
+
+@app.route("/verify/<gid>", methods=["GET"])
+def verify_page(gid):
+    try:
+        giveaway = store.get_giveaway(gid)
+    except Exception:
+        giveaway = None
+    if not giveaway:
+        return Response("not found", status=404)
+    return Response(render_verify_page(giveaway), mimetype="text/html")
+
+
+@app.errorhandler(404)
+def not_found(_):
+    return Response("not found", status=404)
+
+
+@app.errorhandler(500)
+def server_error(_):
+    return Response("server error", status=500)
+
+
+if __name__ == "__main__":
+    app.run(port=int(os.getenv("PORT", "8000")), debug=True)

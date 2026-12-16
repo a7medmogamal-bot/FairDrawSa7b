@@ -3,15 +3,11 @@
   "builds": [
     {
       "src": "index.py",
-      "use": "@vercel/python"
-    },
-    {
-      "src": "roulette.js",
-      "use": "@vercel/static"
+      "use": "@vercel/python",
+      "config": { "maxLambdaSize": "25mb" }
     }
   ],
   "routes": [
-    { "src": "/roulette.js", "dest": "/roulette.js" },
     { "src": "/(.*)", "dest": "/index.py" }
   ]
 }
